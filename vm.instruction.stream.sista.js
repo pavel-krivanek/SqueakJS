@@ -150,8 +150,8 @@ Squeak.InstructionStream.subclass('Squeak.InstructionStreamSista',
                 return client.pushFullClosure(literalIndex, numCopied, compiledBlock.methodNumArgs());
             }
             case 0xFA: {
-                var numArgs = (b2 & 7) + this.mod(extA, 16) * 8,
-                    numCopied = (b2 >> 3 & 0x7) + this.div(extA, 16) * 8,
+                var numArgs = (b2 & 7) + (extA & 0xF) * 8,
+                    numCopied = (b2 >> 3 & 0x7) + (extA >> 4) * 8,
                     blockSize = b3 + (extB << 8);
                 return client.pushClosureCopy(numCopied, numArgs, blockSize);
             }

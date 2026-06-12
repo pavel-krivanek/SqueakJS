@@ -43,9 +43,10 @@ if (ignoreQuit) {
 var fullName = processArgs[0];
 if (!fullName) {
     console.error("No image name specified.");
-    console.log("Usage (simplified): " + path.basename(process.argv0) + path.basename(process.argv[1]) + " [-ignoreQuit] <image filename>");
+    console.log("Usage (simplified): " + path.basename(process.argv0) + path.basename(process.argv[1]) + " [-ignoreQuit] <image filename> [image arguments...]");
     process.exit(1);
 }
+var imageArgs = processArgs.slice(1);
 var root = path.dirname(fullName) + path.sep;
 var imageName = path.basename(fullName, ".image");
 
@@ -95,13 +96,14 @@ require("./vm.display.headless.js");    // use headless display to prevent image
 require("./vm.input.js");
 require("./vm.input.headless.js");    // use headless input to prevent image crashing/becoming unresponsive
 require("./vm.plugins.js");
+require("./vm.plugins.ffi.js");
 require("./vm.plugins.file.node");
 
 // Set the appropriate VM and platform values
 Object.extend(Squeak, {
     vmPath: process.cwd() + path.sep,
-    platformSubtype: "Node.js",
-    osVersion: process.version + " " + os.platform() + " " + os.release() + " " + os.arch(),
+    platformSubtype: os.arch() === "x64" ? "x86_64" : os.arch(),
+    osVersion: os.platform() === "linux" ? "linux-gnu" : process.version + " " + os.platform() + " " + os.release() + " " + os.arch(),
     windowSystem: "none",
 });
 
@@ -131,9 +133,69 @@ fs.readFile(root + imageName + ".image", function(error, data) {
     var image = new Squeak.Image(root + imageName);
     image.readFromBuffer(data.buffer, function startRunning() {
 
-        // Create fake display and create interpreter
-        var display = { vmOptions: [ "-vm-display-null", "-nodisplay" ] };
-        var vm = new Squeak.Interpreter(image, display);
+        // Create fake display and create interpreter.
+        // Keep argv compatible with getSystemAttribute: attr >= 0:
+        //   0 -> VM path, 1 -> image path, 2... -> image-side command arguments.
+        // Keep vmOptions compatible with attr < 0. Pharo headless startup asks
+        // for --headless via getSystemAttribute: -1.
+        var vmFile = Squeak.vmPath + Squeak.vmFile;
+        var display = {
+            vmOptions: [ "--headless" ],
+            argv: [ vmFile, fullName ].concat(imageArgs),
+            documentName: imageArgs[0],
+        };
+        var vm = new Squeak.Interpreter(image, display, { unix: os.platform() === "linux" });
+        if (process.env.SQUEAKJS_DUMP_AFTER_MS) {
+            var dumpAfterMs = Number(process.env.SQUEAKJS_DUMP_AFTER_MS);
+            if (Number.isFinite(dumpAfterMs) && dumpAfterMs > 0) {
+                setTimeout(function dumpAndExit() {
+                    console.error("SQUEAKJS_DIAGNOSTIC_DUMP begin");
+                    try {
+                        console.error("byteCodeCount=" + vm.byteCodeCount + " sendCount=" + vm.sendCount + " pc=" + vm.pc + " sp=" + vm.sp);
+                        var method = vm.method;
+                        console.error("methodClass=" + (method && method.sqClass && method.sqClass.className && method.sqClass.className()));
+                        console.error("methodBytes=" + (method && method.bytes && method.bytes.length) + " methodPointers=" + (method && method.pointers && method.pointers.length));
+                        if (method && method.pointers) {
+                            for (var i = 0; i < method.pointers.length; i++) {
+                                var lit = method.pointers[i];
+                                console.error("methodPointer[" + i + "] class=" + (lit && lit.sqClass && lit.sqClass.className && lit.sqClass.className()) + " value=" + lit);
+                            }
+                        }
+                        var ctx = vm.activeContext;
+                        for (var depth = 0; ctx && !ctx.isNil && depth < 30; depth++) {
+                            var m = ctx.pointers && ctx.pointers[Squeak.Context_method];
+                            var mClass = m && m.sqClass && m.sqClass.className && m.sqClass.className();
+                            var mName = "";
+                            try { if (mClass === "CompiledMethod") mName = " " + vm.printMethod(m, ctx); } catch(_e) {}
+                            console.error("ctx[" + depth + "] class=" + (ctx.sqClass && ctx.sqClass.className && ctx.sqClass.className()) + " methodClass=" + mClass + " methodBytes=" + (m && m.bytes && m.bytes.length) + " pc=" + ctx.pointers[Squeak.Context_instructionPointer] + " sp=" + ctx.pointers[Squeak.Context_stackPointer] + " method=" + String(m) + mName);
+                            if (depth < 12 && ctx.pointers) {
+                                var limit = Math.min(ctx.pointers.length, Squeak.Context_tempFrameStart + 8);
+                                for (var slot = Squeak.Context_receiver; slot < limit; slot++) {
+                                    var val = ctx.pointers[slot];
+                                    if (val && !val.isNil) {
+                                        var vClass = val.sqClass && val.sqClass.className && val.sqClass.className();
+                                        console.error("  slot[" + slot + "] class=" + vClass + " value=" + String(val));
+                                        if ((vClass === "KeyNotFound" || vClass === "UnhandledError" || vClass === "SubscriptOutOfBounds") && val.pointers) {
+                                            for (var vp = 0; vp < val.pointers.length; vp++) {
+                                                var vv = val.pointers[vp];
+                                                if (vv && !vv.isNil) console.error("    objSlot[" + vp + "] class=" + (vv.sqClass && vv.sqClass.className && vv.sqClass.className()) + " value=" + String(vv));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            ctx = ctx.pointers[Squeak.Context_sender];
+                        }
+                    } catch(e) {
+                        console.error("diagnostic dump failed: " + (e && e.stack || e));
+                    }
+                    console.error("SQUEAKJS_DIAGNOSTIC_DUMP end");
+                    display.quitFlag = true;
+                    process.exitCode = 124;
+                    process.exit();
+                }, dumpAfterMs);
+            }
+        }
         function run() {
             try {
                 vm.interpret(200, function runAgain(ms) {
@@ -146,6 +208,8 @@ fs.readFile(root + imageName + ".image", function(error, data) {
                 });
             } catch(e) {
                 console.error("Failure during Squeak run: ", e);
+                display.quitFlag = true;
+                process.exitCode = 1;
             }
         }
 

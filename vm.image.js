@@ -135,8 +135,10 @@ Object.subclass('Squeak.Image',
         var nativeFloats = (version & 1) !== 0;
         this.hasClosures = !([6501, 6502, 68000].indexOf(version) >= 0);
         this.isSpur = (version & 16) !== 0;
-        // var multipleByteCodeSetsActive = (version & 256) !== 0; // not used
+        this.multipleByteCodeSetsActive = (version & 256) !== 0;
         var is64Bit = version >= 68000;
+        this.is64Bit = is64Bit;
+        this.bytesPerWord = is64Bit ? 8 : 4;
         if (is64Bit && !this.isSpur) throw Error("64 bit non-spur images not supported yet");
         if (is64Bit)  { readWord = readWord64; wordSize = 8; }
         // parse image header
@@ -341,7 +343,7 @@ Object.subclass('Squeak.Image',
                 this.decorateKnownObjects();
                 if (this.isSpur) {
                     this.fixSkippedOops(oopAdjust);
-                    if (is64Bit) this.fixPCs();
+                    if (is64Bit && this.useFourBytePCsIn64BitImages) this.fixPCs();
                     this.ensureFullBlockClosureClass(this.specialObjectsArray, compactClasses);
                 } else {
                     this.fixCompiledMethods();
@@ -496,29 +498,52 @@ Object.subclass('Squeak.Image',
     gcRoots: function() {
         // the roots of the system
         this.vm.storeContextRegisters();        // update active context
-        return [this.specialObjectsArray, this.vm.activeContext];
+        var roots = [this.specialObjectsArray, this.vm.activeContext];
+        if (this.mournQueue && this.mournQueue.length) {
+            // Pharo's Spur VM keeps the mourner queue as an object-stack root.
+            // A queued ephemeron/weak mourner must survive later collections
+            // until primitiveFetchNextMourner hands it to the image.
+            for (var i = 0; i < this.mournQueue.length; i++)
+                roots.push(this.mournQueue[i]);
+        }
+        return roots;
     },
-    markReachableObjects: function() {
-        // FullGC: Visit all reachable objects and mark them.
-        // Return surviving new objects (young objects to be tenured).
-        // Contexts are handled specially: they have garbage beyond the stack pointer
-        // which must not be traced, and is cleared out here
-        // In weak objects, only the inst vars are traced
-        var todo = this.gcRoots();
-        var newObjects = [];
-        this.weakObjects = [];
+    isEphemeronObject: function(object) {
+        return object && typeof object === "object"
+            && typeof object.isEphemeron === "function"
+            && object.isEphemeron();
+    },
+    ephemeronKeyOf: function(ephemeron) {
+        return ephemeron.pointers && ephemeron.pointers.length > 0
+            ? ephemeron.pointers[0]
+            : this.vm.nilObj;
+    },
+    isEphemeronKeyAlive: function(key) {
+        // Immediate values, nil/true/false, and already-marked objects cannot die
+        // in the current collection.  Non-immediate unmarked objects are the
+        // keys that make an ephemeron eligible for mourning.
+        return typeof key !== "object" || !!key.mark || !!key.isNil || !!key.isTrue || !!key.isFalse;
+    },
+    traceReachableObjects: function(todo, newObjects, ephemerons) {
         while (todo.length > 0) {
             var object = todo.pop();
-            if (object.mark) continue;    // objects are added to todo more than once
-            if (object.oop < 0)           // it's a new object
+            if (!object || object.mark) continue;    // objects are added to todo more than once
+            if (object.oop < 0)                      // it's a new object
                 newObjects.push(object);
-            object.mark = true;           // mark it
-            if (!object.sqClass.mark)     // trace class if not marked
-                todo.push(object.sqClass);
+            object.mark = true;                      // mark it
+            if (object.sqClass && !object.sqClass.mark)
+                todo.push(object.sqClass);           // trace class if not marked
             var body = object.pointers;
-            if (body) {                   // trace all unmarked pointers
+            if (body) {                              // trace all unmarked pointers
                 var n = body.length;
-                if (object.isWeak()) {
+                if (this.isEphemeronObject(object)) {
+                    // Ephemerons are not traced strongly at first.  Their first
+                    // slot is the key; the remaining slots are traced only if
+                    // the key is found alive independently.
+                    ephemerons.push(object);
+                    continue;
+                }
+                if (object.isWeak && object.isWeak()) {
                     n = object.sqClass.classInstSize();     // do not trace weak fields
                     this.weakObjects.push(object);
                 }
@@ -533,6 +558,82 @@ Object.subclass('Squeak.Image',
                 // Note: "immediate" character objects in Spur always stay marked
             }
         }
+    },
+    traceEphemeronStrongly: function(ephemeron, newObjects, ephemerons) {
+        if (!ephemeron.pointers) return;
+        var todo = [];
+        for (var i = 0; i < ephemeron.pointers.length; i++) {
+            var child = ephemeron.pointers[i];
+            if (typeof child === "object" && !child.mark)
+                todo.push(child);
+        }
+        this.traceReachableObjects(todo, newObjects, ephemerons);
+    },
+    processEphemerons: function(ephemerons, newObjects, isKeyAlive, traceStrongly) {
+        // Spur ephemeron rule: the ephemeron object itself can be live while
+        // its key does not keep itself live.  If the key is live independently,
+        // trace the ephemeron's contents.  If no pending ephemeron has a live
+        // key, all remaining ephemerons fire and become ordinary pointer
+        // objects, preserving key/value for the mourner process.
+        isKeyAlive = isKeyAlive || this.isEphemeronKeyAlive.bind(this);
+        traceStrongly = traceStrongly || this.traceEphemeronStrongly.bind(this);
+        var pending = [];
+        for (var p = 0; p < ephemerons.length; p++)
+            if (pending.indexOf(ephemerons[p]) < 0) pending.push(ephemerons[p]);
+        while (pending.length > 0) {
+            var deferred = [], progressed = false;
+            for (var i = 0; i < pending.length; i++) {
+                var ephemeron = pending[i];
+                if (!this.isEphemeronObject(ephemeron)) continue;
+                if (isKeyAlive(this.ephemeronKeyOf(ephemeron))) {
+                    ephemeron._ephemeronFired = false;
+                    traceStrongly(ephemeron, newObjects, deferred);
+                    progressed = true;
+                } else {
+                    deferred.push(ephemeron);
+                }
+            }
+            if (!deferred.length) break;
+            if (!progressed) {
+                for (var j = 0; j < deferred.length; j++) {
+                    this.queueMourner(deferred[j]);
+                    traceStrongly(deferred[j], newObjects, []);
+                }
+                break;
+            }
+            pending = deferred;
+        }
+    },
+    queueMourner: function(ephemeronOrWeakArray) {
+        if (!this.mournQueue) this.mournQueue = [];
+        if (this.mournQueue.indexOf(ephemeronOrWeakArray) >= 0) return;
+        this.mournQueue.push(ephemeronOrWeakArray);
+        if (this.isEphemeronObject(ephemeronOrWeakArray)) {
+            ephemeronOrWeakArray._ephemeronFired = true;
+            ephemeronOrWeakArray._format = 1; // Spur nonIndexablePointerFormat
+        }
+        if (this.vm) {
+            this.vm.pendingFinalizationSignals = (this.vm.pendingFinalizationSignals || 0) + 1;
+            if (this.vm.forceInterruptCheck) this.vm.forceInterruptCheck();
+        }
+    },
+    dequeueMourner: function() {
+        return this.mournQueue && this.mournQueue.length > 0
+            ? this.mournQueue.pop()
+            : null;
+    },
+    markReachableObjects: function() {
+        // FullGC: Visit all reachable objects and mark them.
+        // Return surviving new objects (young objects to be tenured).
+        // Contexts are handled specially: they have garbage beyond the stack pointer
+        // which must not be traced, and is cleared out here.
+        // Weak objects do not trace weak fields. Ephemerons additionally delay
+        // tracing all fields until the key is known to be alive independently.
+        var newObjects = [];
+        this.weakObjects = [];
+        var ephemerons = [];
+        this.traceReachableObjects(this.gcRoots(), newObjects, ephemerons);
+        this.processEphemerons(ephemerons, newObjects);
         // pre-spur sort by oop to preserve creation order
         return this.isSpur ? newObjects : newObjects.sort(function(a,b){return b.oop - a.oop});
     },
@@ -602,16 +703,20 @@ Object.subclass('Squeak.Image',
         }
     },
     finalizeWeakReferences: function() {
-        // nil out all weak fields that did not survive GC
-        var weakObjects = this.weakObjects;
+        // nil out all weak fields that did not survive GC.  During partial GC,
+        // surviving young objects have been assigned temporary positive oops by
+        // appendToYoungSpace, so a remaining negative oop means the referent did
+        // not survive this collection.  Immediates and old objects are kept.
+        var weakObjects = this.weakObjects || [];
         this.weakObjects = null;
         for (var o = 0; o < weakObjects.length; o++) {
             var weakObj = weakObjects[o],
-                pointers = weakObj.pointers,
+                pointers = weakObj.pointers || [],
                 firstWeak = weakObj.sqClass.classInstSize(),
                 finalized = false;
             for (var i = firstWeak; i < pointers.length; i++) {
-                if (pointers[i].oop < 0) {    // ref is not in old-space
+                var referent = pointers[i];
+                if (typeof referent === "object" && referent.oop < 0) {    // ref is not in old/young survivor space
                     pointers[i] = this.vm.nilObj;
                     finalized = true;
                 }
@@ -620,7 +725,7 @@ Object.subclass('Squeak.Image',
                 this.vm.pendingFinalizationSignals++;
                 if (firstWeak >= 2) { // check if weak obj is a finalizer item
                     var list = weakObj.pointers[Squeak.WeakFinalizerItem_list];
-                    if (list.sqClass == this.vm.specialObjects[Squeak.splOb_ClassWeakFinalizer]) {
+                    if (list && list.sqClass == this.vm.specialObjects[Squeak.splOb_ClassWeakFinalizer]) {
                         // add weak obj as first in the finalization list
                         var items = list.pointers[Squeak.WeakFinalizationList_first];
                         weakObj.pointers[Squeak.WeakFinalizerItem_next] = items;
@@ -655,21 +760,63 @@ Object.subclass('Squeak.Image',
             "kept " + this.youngSpaceCount.toLocaleString() + " young (" + (previous - this.youngSpaceCount).toLocaleString() + " gc'ed)");
         return young[0];
     },
-    youngRoots: function() {
-        // PartialGC: Find new objects directly pointed to by old objects.
-        // For speed we only scan "dirty" objects that have been written to
-        var roots = this.gcRoots().filter(function(obj){return obj.oop < 0;}),
+    isPartialEphemeronKeyAlive: function(key) {
+        // Partial GC only collects new-space objects.  Old-space objects and
+        // immediates are live for this scavenge; a young key is live only if it
+        // was marked independently before ephemeron processing.
+        return typeof key !== "object"
+            || !!key.isNil || !!key.isTrue || !!key.isFalse
+            || key.oop >= 0
+            || !!key.mark;
+    },
+    scanYoungStrongPointersOf: function(object, roots, limit) {
+        var body = object.pointers || [],
+            dirty = false,
+            n = limit == null ? body.length : Math.min(limit, body.length);
+        for (var i = 0; i < n; i++) {
+            var child = body[i];
+            if (typeof child === "object" && child.oop < 0) {
+                roots.push(child);
+                dirty = true;
+            }
+        }
+        return dirty;
+    },
+    hasYoungPointerIn: function(object, startIndex) {
+        var body = object.pointers || [];
+        for (var i = startIndex || 0; i < body.length; i++) {
+            var child = body[i];
+            if (typeof child === "object" && child.oop < 0)
+                return true;
+        }
+        return false;
+    },
+    youngRoots: function(ephemerons) {
+        // PartialGC: Find new objects directly pointed to by roots and old objects.
+        // For speed we only scan "dirty" old objects.  Weak arrays and
+        // ephemerons are not ordinary strong referrers: weak fields must not keep
+        // young referents alive, and ephemeron fields are deferred until their
+        // keys are known to be live independently.
+        var roots = this.gcRoots().filter(function(obj){return obj && obj.oop < 0;}),
             object = this.firstOldObject;
         while (object) {
             if (object.dirty) {
-                var body = object.pointers,
-                    dirty = false;
-                for (var i = 0; i < body.length; i++) {
-                    var child = body[i];
-                    if (typeof child === "object" && child.oop < 0) { // if child is new
-                        roots.push(child);
+                var dirty = false,
+                    body = object.pointers || [];
+                if (this.isEphemeronObject(object)) {
+                    dirty = this.hasYoungPointerIn(object, 0);
+                    if (dirty && ephemerons.indexOf(object) < 0)
+                        ephemerons.push(object);
+                } else if (object.isWeak && object.isWeak()) {
+                    var firstWeak = object.sqClass.classInstSize();
+                    dirty = this.scanYoungStrongPointersOf(object, roots, firstWeak);
+                    if (this.hasYoungPointerIn(object, firstWeak)) {
                         dirty = true;
+                        if (this.weakObjects.indexOf(object) < 0)
+                            this.weakObjects.push(object);
                     }
+                } else {
+                    dirty = this.scanYoungStrongPointersOf(object, roots, body.length);
                 }
                 if (!dirty) object.dirty = false;
             }
@@ -677,29 +824,30 @@ Object.subclass('Squeak.Image',
         }
         return roots;
     },
-    findYoungObjects: function() {
-        // PartialGC: find new objects transitively reachable from old objects
-        var todo = this.youngRoots(),     // direct pointers from old space
-            newObjects = [];
-        this.youngRootsCount = todo.length;
-        this.weakObjects = [];
+    traceReachableYoungObjects: function(todo, newObjects, ephemerons) {
         while (todo.length > 0) {
             var object = todo.pop();
-            if (object.mark) continue;    // objects are added to todo more than once
+            if (!object || object.mark || object.oop >= 0) continue;
             newObjects.push(object);
-            object.mark = true;           // mark it
-            if (object.sqClass.oop < 0)   // trace class if new
+            object.mark = true;
+            if (object.sqClass && object.sqClass.oop < 0)
                 todo.push(object.sqClass);
             var body = object.pointers;
-            if (body) {                   // trace all unmarked pointers
+            if (body) {
                 var n = body.length;
-                if (object.isWeak()) {
-                    n = object.sqClass.classInstSize();     // do not trace weak fields
-                    this.weakObjects.push(object);
+                if (this.isEphemeronObject(object)) {
+                    if (ephemerons.indexOf(object) < 0)
+                        ephemerons.push(object);
+                    continue;
                 }
-                if (this.vm.isContext(object)) {            // contexts have garbage beyond SP
+                if (object.isWeak && object.isWeak()) {
+                    n = object.sqClass.classInstSize();
+                    if (this.weakObjects.indexOf(object) < 0)
+                        this.weakObjects.push(object);
+                }
+                if (this.vm.isContext(object)) {
                     n = object.contextSizeWithStack();
-                    for (var i = n; i < body.length; i++)   // clean up that garbage
+                    for (var i = n; i < body.length; i++)
                         body[i] = this.vm.nilObj;
                 }
                 for (var i = 0; i < n; i++) {
@@ -709,6 +857,32 @@ Object.subclass('Squeak.Image',
                 }
             }
         }
+    },
+    traceYoungEphemeronStrongly: function(ephemeron, newObjects, ephemerons) {
+        var todo = [], body = ephemeron.pointers || [];
+        for (var i = 0; i < body.length; i++) {
+            var child = body[i];
+            if (typeof child === "object" && child.oop < 0 && !child.mark)
+                todo.push(child);
+        }
+        this.traceReachableYoungObjects(todo, newObjects, ephemerons);
+    },
+    findYoungObjects: function() {
+        // PartialGC: find new objects transitively reachable from old objects.
+        // Ephemerons are delayed until all ordinary young survivors are known,
+        // then processed with the same fixed-point rule as full GC but using
+        // partial-GC key liveness.
+        this.weakObjects = [];
+        var ephemerons = [],
+            todo = this.youngRoots(ephemerons),     // direct pointers from old space
+            newObjects = [];
+        this.youngRootsCount = todo.length;
+        this.traceReachableYoungObjects(todo, newObjects, ephemerons);
+        this.processEphemerons(
+            ephemerons,
+            newObjects,
+            this.isPartialEphemeronKeyAlive.bind(this),
+            this.traceYoungEphemeronStrongly.bind(this));
         // pre-spur sort by oop to preserve creation order
         return this.isSpur ? newObjects : newObjects.sort(function(a,b){return b.oop - a.oop});
     },
@@ -762,6 +936,9 @@ Object.subclass('Squeak.Image',
         var newObject = new (aClass.classInstProto()); // Squeak.Object
         var hash = this.registerObject(newObject);
         newObject.initInstanceOf(aClass, indexableSize, hash, filler);
+        if (this.is64Bit && this.isSpur && this.multipleByteCodeSetsActive &&
+            aClass && aClass.className && /^(CompiledMethod|CompiledBlock)$/.test(aClass.className()))
+            newObject.forceSista = true;
         this.hasNewInstances[aClass.oop] = true;   // need GC to find all instances
         return newObject;
     },

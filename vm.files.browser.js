@@ -385,7 +385,15 @@ Object.extend(Squeak,
         return true;
     },
     dirCreate: function(dirpath, withParents, force) {
-        var path = this.splitFilePath(dirpath); if (!path.basename) return false;
+        var path = this.splitFilePath(dirpath);
+        // The browser filesystem root already exists.  This also makes the
+        // synthetic /SqueakJS root alias idempotent after FilePlugin path
+        // translation maps it back to "/".  Native Pharo startup calls
+        // ensureCreateDirectory: on /SqueakJS before descending into the real
+        // local cache path; treating root creation as success keeps that path
+        // equivalent to an existing directory instead of a primitive failure.
+        if (path.fullname === "/") return true;
+        if (!path.basename) return false;
         if (withParents && !Squeak.Settings["squeak:" + path.dirname]) Squeak.dirCreate(path.dirname, true);
         var parent = this.dirList(path.dirname); if (!parent) return false;
         var existing = parent[path.basename];

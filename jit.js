@@ -220,7 +220,7 @@ to single-step.
 'generating', {
     generate: function(method, optClass, optSel, optInstVarNames) {
         this.method = method;
-        this.sista = method.methodSignFlag();
+        this.sista = method.methodSignFlag() || method.forceSista;
         this.pc = 0;                // next bytecode
         this.endPC = 0;             // pc of furthest jump target
         this.prevPC = 0;            // pc at start of current instruction
@@ -689,7 +689,7 @@ to single-step.
                 case 0xF9:
                     b2 = bytes[this.pc++];
                     b3 = bytes[this.pc++];
-                    this.generatePushFullClosure(b2 + extA * 255, b3);
+                    this.generatePushFullClosure(b2 + extA * 256, b3);
                     break;
                 case 0xFA:
                     b2 = bytes[this.pc++];
@@ -980,10 +980,10 @@ to single-step.
                 this.source.push("vm.success = true; if(!vm.pop2AndPushIntResult(vm.div(vm.stackInteger(1),vm.stackInteger(0)))) { vm.pc = ", this.pc, "; vm.sendSpecial(13); return}\n");
                 return;
             case 0xE: // bitAnd:
-                this.source.push("vm.success = true; if(!vm.pop2AndPushIntResult(vm.stackInteger(1) & vm.stackInteger(0))) { vm.pc = ", this.pc, "; vm.sendSpecial(14); return}\n");
+                this.source.push("vm.success = true; if(!vm.pop2AndPushIntResult(vm.quickBitAnd(vm.stackInteger(1), vm.stackInteger(0)))) { vm.pc = ", this.pc, "; vm.sendSpecial(14); return}\n");
                 return;
             case 0xF: // bitOr:
-                this.source.push("vm.success = true; if(!vm.pop2AndPushIntResult(vm.stackInteger(1) | vm.stackInteger(0))) { vm.pc = ", this.pc, "; vm.sendSpecial(15); return}\n");
+                this.source.push("vm.success = true; if(!vm.pop2AndPushIntResult(vm.quickBitOr(vm.stackInteger(1), vm.stackInteger(0)))) { vm.pc = ", this.pc, "; vm.sendSpecial(15); return}\n");
                 return;
         }
     },

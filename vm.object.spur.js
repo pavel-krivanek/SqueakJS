@@ -304,7 +304,7 @@ Squeak.Object.subclass('Squeak.ObjectSpur',
         if (fmt < 12) return this.wordsSize(); // words
         if (fmt < 16) return this.shortsSize(); // shorts
         if (fmt < 24) return this.bytesSize(); // bytes
-        return 4 * this.pointersSize() + this.bytesSize(); // methods
+        return (primHandler.vm.image.bytesPerWord || (primHandler.vm.image.is64Bit ? 8 : 4)) * this.pointersSize() + this.bytesSize(); // methods
     },
     snapshotSize: function() {
         // words of extra object header and body this object would take up in image snapshot
@@ -394,6 +394,9 @@ Squeak.Object.subclass('Squeak.ObjectSpur',
     },
     isWeak: function() {
         return this._format === 4;
+    },
+    isEphemeron: function() {
+        return this._format === 5;
     },
     isMethod: function() {
         return this._format >= 24;

@@ -47,6 +47,11 @@ Object.subclass('Squeak.Primitives',
         this.loadedModules = {};
         this.builtinModules = {};
         this.patchModules = {};
+        this.ffiModules = {};
+        this.ffiFuncs = [];
+        this.ffiNextExtAddr = 0;
+        this.ffiOopAddressMap = {};
+        this.ffi_lastError = 0;
         this.interpreterProxy = new Squeak.InterpreterProxy(this.vm);
     },
     initPlugins: function() {
@@ -81,15 +86,15 @@ Object.subclass('Squeak.Primitives',
         this.success = true;
         switch (index) {
             // Integer Primitives (0-19)
-            case 1: return this.popNandPushIntIfOK(argCount+1,this.stackInteger(1) + this.stackInteger(0));  // Integer.add
-            case 2: return this.popNandPushIntIfOK(argCount+1,this.stackInteger(1) - this.stackInteger(0));  // Integer.subtract
+            case 1: return this.primitiveAddLargeIntegers(argCount);  // Integer.add
+            case 2: return this.primitiveSubtractLargeIntegers(argCount);  // Integer.subtract
             case 3: return this.popNandPushBoolIfOK(argCount+1, this.stackInteger(1) < this.stackInteger(0));   // Integer.less
             case 4: return this.popNandPushBoolIfOK(argCount+1, this.stackInteger(1) > this.stackInteger(0));   // Integer.greater
             case 5: return this.popNandPushBoolIfOK(argCount+1, this.stackInteger(1) <= this.stackInteger(0));  // Integer.leq
             case 6: return this.popNandPushBoolIfOK(argCount+1, this.stackInteger(1) >= this.stackInteger(0));  // Integer.geq
             case 7: return this.popNandPushBoolIfOK(argCount+1, this.stackInteger(1) === this.stackInteger(0)); // Integer.equal
             case 8: return this.popNandPushBoolIfOK(argCount+1, this.stackInteger(1) !== this.stackInteger(0)); // Integer.notequal
-            case 9: return this.popNandPushIntIfOK(argCount+1,this.stackInteger(1) * this.stackInteger(0));  // Integer.multiply *
+            case 9: return this.primitiveMultiplyLargeIntegers(argCount);  // Integer.multiply *
             case 10: return this.popNandPushIntIfOK(argCount+1,this.vm.quickDivide(this.stackInteger(1),this.stackInteger(0)));  // Integer.divide /  (fails unless exact)
             case 11: return this.popNandPushIntIfOK(argCount+1,this.vm.mod(this.stackInteger(1),this.stackInteger(0)));  // Integer.mod \\
             case 12: return this.popNandPushIntIfOK(argCount+1,this.vm.div(this.stackInteger(1),this.stackInteger(0)));  // Integer.div //
@@ -102,24 +107,24 @@ Object.subclass('Squeak.Primitives',
             case 19: return false;                                 // Guard primitive for simulation -- *must* fail
             // LargeInteger Primitives (20-39)
             // 32-bit logic is aliased to Integer prims above
-            case 20: this.vm.warnOnce("missing primitive: 20 (primitiveRemLargeIntegers)"); return false;
-            case 21: this.vm.warnOnce("missing primitive: 21 (primitiveAddLargeIntegers)"); return false;
-            case 22: this.vm.warnOnce("missing primitive: 22 (primitiveSubtractLargeIntegers)"); return false;
+            case 20: return this.primitiveRemLargeIntegers(argCount);
+            case 21: return this.primitiveAddLargeIntegers(argCount);
+            case 22: return this.primitiveSubtractLargeIntegers(argCount);
             case 23: return this.primitiveLessThanLargeIntegers(argCount);
             case 24: return this.primitiveGreaterThanLargeIntegers(argCount);
             case 25: return this.primitiveLessOrEqualLargeIntegers(argCount);
             case 26: return this.primitiveGreaterOrEqualLargeIntegers(argCount);
             case 27: return this.primitiveEqualLargeIntegers(argCount);
             case 28: return this.primitiveNotEqualLargeIntegers(argCount);
-            case 29: this.vm.warnOnce("missing primitive: 29 (primitiveMultiplyLargeIntegers)"); return false;
-            case 30: this.vm.warnOnce("missing primitive: 30 (primitiveDivideLargeIntegers)"); return false;
-            case 31: this.vm.warnOnce("missing primitive: 31 (primitiveModLargeIntegers)"); return false;
-            case 32: this.vm.warnOnce("missing primitive: 32 (primitiveDivLargeIntegers)"); return false;
-            case 33: this.vm.warnOnce("missing primitive: 33 (primitiveQuoLargeIntegers)"); return false;
-            case 34: this.vm.warnOnce("missing primitive: 34 (primitiveBitAndLargeIntegers)"); return false;
-            case 35: this.vm.warnOnce("missing primitive: 35 (primitiveBitOrLargeIntegers)"); return false;
-            case 36: this.vm.warnOnce("missing primitive: 36 (primitiveBitXorLargeIntegers)"); return false;
-            case 37: this.vm.warnOnce("missing primitive: 37 (primitiveBitShiftLargeIntegers)"); return false;
+            case 29: return this.primitiveMultiplyLargeIntegers(argCount);
+            case 30: return this.primitiveDivideLargeIntegers(argCount);
+            case 31: return this.primitiveModLargeIntegers(argCount);
+            case 32: return this.primitiveDivLargeIntegers(argCount);
+            case 33: return this.primitiveQuoLargeIntegers(argCount);
+            case 34: return this.primitiveBitAndLargeIntegers(argCount);
+            case 35: return this.primitiveBitOrLargeIntegers(argCount);
+            case 36: return this.primitiveBitXorLargeIntegers(argCount);
+            case 37: return this.primitiveBitShiftLargeIntegers(argCount);
             case 38: return this.popNandPushIfOK(argCount+1, this.objectAt(false,false,false)); // Float basicAt
             case 39: return this.popNandPushIfOK(argCount+1, this.objectAtPut(false,false,false)); // Float basicAtPut
             // Float Primitives (40-59)
@@ -247,12 +252,13 @@ Object.subclass('Squeak.Primitives',
             case 154: if (this.oldPrims) return this.primitiveFileRead(argCount);
             case 155: if (this.oldPrims) return this.primitiveFileSetPosition(argCount);
             case 156: if (this.oldPrims) return this.primitiveFileDelete(argCount);
+                return this.primitiveCompareBytes(argCount);
             case 157: if (this.oldPrims) return this.primitiveFileSize(argCount);
                 break;  // fail 150-157 if fell through
             case 158: if (this.oldPrims) return this.primitiveFileWrite(argCount);
-                else this.vm.warnOnce("missing primitive: 158 (primitiveCompareWith)"); return false;
+                return this.primitiveStringCompareWith(argCount);
             case 159: if (this.oldPrims) return this.primitiveFileRename(argCount);
-                return this.popNandPushIntIfOK(argCount+1, this.stackSigned53BitInt(0) * 1664525 & 0xFFFFFFF); // primitiveHashMultiply
+                return this.primitiveHashMultiply(argCount); // primitiveHashMultiply
             case 160: if (this.oldPrims) return this.primitiveDirectoryCreate(argCount);
                 else return this.primitiveAdoptInstance(argCount);
             case 161: if (this.oldPrims) return this.primitiveDirectoryDelimitor(argCount);
@@ -260,7 +266,7 @@ Object.subclass('Squeak.Primitives',
             case 162: if (this.oldPrims) return this.primitiveDirectoryLookup(argCount);
                 break;  // fail
             case 163: if (this.oldPrims) return this.primitiveDirectoryDelete(argCount);
-                else this.vm.warnOnce("missing primitive: 163 (primitiveGetImmutability)"); return false;
+                else return this.popNandPushIfOK(argCount+1, this.vm.falseObj); // Fake primitiveGetImmutability
             case 164: return this.popNandPushIfOK(argCount+1, this.vm.trueObj); // Fake primitiveSetImmutability
             case 165:
             case 166: return this.primitiveIntegerAtAndPut(argCount);
@@ -274,8 +280,7 @@ Object.subclass('Squeak.Primitives',
             case 171: if (this.oldPrims) return this.namedPrimitive('SoundPlugin', 'primitiveSoundStartWithSemaphore', argCount);
                 else return this.popNandPushIfOK(argCount+1, this.stackNonInteger(0).hash); //primitiveImmediateAsInteger
             case 172: if (this.oldPrims) return this.namedPrimitive('SoundPlugin', 'primitiveSoundStop', argCount);
-                this.vm.warnOnce("missing primitive: 172 (primitiveFetchMourner)");
-                return this.popNandPushIfOK(argCount+1, this.vm.nilObj); // do not fail
+                return this.primitiveFetchNextMourner(argCount);
             case 173: if (this.oldPrims) return this.namedPrimitive('SoundPlugin', 'primitiveSoundAvailableSpace', argCount);
                 else return this.popNandPushIfOK(argCount+1, this.objectAt(false,false,true)); // slotAt:
             case 174: if (this.oldPrims) return this.namedPrimitive('SoundPlugin', 'primitiveSoundPlaySamples', argCount);
@@ -422,9 +427,57 @@ Object.subclass('Squeak.Primitives',
             case 572: return this.primitiveListBuiltinModule(argCount);
             case 573: return this.primitiveListLoadedModule(argCount);
             case 575: this.vm.warnOnce("missing primitive: 575 (primitiveHighBit)"); return false;
+            case 600: return this.primitiveByteArrayBooleanAtOffset(argCount);
+            case 601: return this.primitiveByteArrayIntegerAtOffset(argCount, 1, false);
+            case 602: return this.primitiveByteArrayIntegerAtOffset(argCount, 1, true);
+            case 603: return this.primitiveByteArrayIntegerAtOffset(argCount, 2, false);
+            case 604: return this.primitiveByteArrayIntegerAtOffset(argCount, 2, true);
+            case 605: return this.primitiveByteArrayIntegerAtOffset(argCount, 4, false);
+            case 606: return this.primitiveByteArrayIntegerAtOffset(argCount, 4, true);
+            case 607: return this.primitiveByteArrayIntegerAtOffset(argCount, 8, false);
+            case 608: return this.primitiveByteArrayIntegerAtOffset(argCount, 8, true);
+            case 609: return this.primitiveByteArrayPointerAtOffset(argCount);
+            case 613: return this.primitiveByteArrayFloatAtOffset(argCount, 4);
+            case 614: return this.primitiveByteArrayFloatAtOffset(argCount, 8);
+            case 615: return this.primitiveByteArrayBooleanAtOffsetPut(argCount);
+            case 616: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 1, false);
+            case 617: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 1, true);
+            case 618: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 2, false);
+            case 619: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 2, true);
+            case 620: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 4, false);
+            case 621: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 4, true);
+            case 622: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 8, false);
+            case 623: return this.primitiveByteArrayIntegerAtOffsetPut(argCount, 8, true);
+            case 624: return this.primitiveByteArrayPointerAtOffsetPut(argCount);
+            case 628: return this.primitiveByteArrayFloatAtOffsetPut(argCount, 4);
+            case 629: return this.primitiveByteArrayFloatAtOffsetPut(argCount, 8);
             // this is not really a primitive, see findSelectorInClass()
             case 576: return this.vm.primitiveInvokeObjectAsMethod(argCount, primMethod);
             case 578: this.vm.warnOnce("missing primitive: 578 (primitiveSuspendAndBackupPC)"); return false; // see bit 5 of vmParameterAt: 65
+            case 630: return this.primitiveExternalAddressBooleanAtOffset(argCount);
+            case 631: return this.primitiveExternalAddressIntegerAtOffset(argCount, 1, false);
+            case 632: return this.primitiveExternalAddressIntegerAtOffset(argCount, 1, true);
+            case 633: return this.primitiveExternalAddressIntegerAtOffset(argCount, 2, false);
+            case 634: return this.primitiveExternalAddressIntegerAtOffset(argCount, 2, true);
+            case 635: return this.primitiveExternalAddressIntegerAtOffset(argCount, 4, false);
+            case 636: return this.primitiveExternalAddressIntegerAtOffset(argCount, 4, true);
+            case 637: return this.primitiveExternalAddressIntegerAtOffset(argCount, 8, false);
+            case 638: return this.primitiveExternalAddressIntegerAtOffset(argCount, 8, true);
+            case 639: return this.primitiveExternalAddressPointerAtOffset(argCount);
+            case 643: return this.primitiveExternalAddressFloatAtOffset(argCount, 4);
+            case 644: return this.primitiveExternalAddressFloatAtOffset(argCount, 8);
+            case 645: return this.primitiveExternalAddressBooleanAtOffsetPut(argCount);
+            case 646: return this.primitiveStoreUInt8IntoExternalAddress(argCount);
+            case 647: return this.primitiveExternalAddressIntegerAtOffsetPut(argCount, 1, true);
+            case 648: return this.primitiveExternalAddressIntegerAtOffsetPut(argCount, 2, false);
+            case 649: return this.primitiveExternalAddressIntegerAtOffsetPut(argCount, 2, true);
+            case 650: return this.primitiveExternalAddressIntegerAtOffsetPut(argCount, 4, false);
+            case 651: return this.primitiveExternalAddressIntegerAtOffsetPut(argCount, 4, true);
+            case 652: return this.primitiveExternalAddressIntegerAtOffsetPut(argCount, 8, false);
+            case 653: return this.primitiveExternalAddressIntegerAtOffsetPut(argCount, 8, true);
+            case 654: return this.primitiveExternalAddressPointerAtOffsetPut(argCount);
+            case 658: return this.primitiveExternalAddressFloatAtOffsetPut(argCount, 4);
+            case 659: return this.primitiveExternalAddressFloatAtOffsetPut(argCount, 8);
         }
         console.error("primitive " + index + " not implemented yet");
         return false;
@@ -595,7 +648,7 @@ Object.subclass('Squeak.Primitives',
         return true;
     },
     popNandPushIntIfOK: function(nToPop, returnValue) {
-        if (!this.success || !this.vm.canBeSmallInt(returnValue)) return false;
+        if (!this.success || returnValue === Squeak.NonSmallInt || !this.vm.canBeSmallInt(returnValue)) return false;
         this.vm.popNandPush(nToPop, returnValue);
         return true;
     },
@@ -615,7 +668,7 @@ Object.subclass('Squeak.Primitives',
     },
     pos32BitIntFor: function(signed32) {
         // Return the 32-bit quantity as an unsigned 32-bit integer
-        if (signed32 >= 0 && signed32 <= Squeak.MaxSmallInt) return signed32;
+        if (this.vm.canBeSmallInt(signed32) && signed32 >= 0) return signed32;
         var lgIntClass = this.vm.specialObjects[Squeak.splOb_ClassLargePositiveInteger],
             lgIntObj = this.vm.instantiateClass(lgIntClass, 4),
             bytes = lgIntObj.bytes;
@@ -665,7 +718,7 @@ Object.subclass('Squeak.Primitives',
     },
     signed32BitIntegerFor: function(signed32) {
         // Return the 32-bit quantity as a signed 32-bit integer
-        if (signed32 >= Squeak.MinSmallInt && signed32 <= Squeak.MaxSmallInt) return signed32;
+        if (this.vm.canBeSmallInt(signed32)) return signed32;
         var negative = signed32 < 0,
             unsigned = negative ? -signed32 : signed32,
             lgIntClass = negative ? Squeak.splOb_ClassLargeNegativeInteger : Squeak.splOb_ClassLargePositiveInteger,
@@ -705,48 +758,28 @@ Object.subclass('Squeak.Primitives',
 },
 'numbers', {
     doBitAnd: function() {
-        var rcvr = this.stackPos32BitInt(1);
-        var arg = this.stackPos32BitInt(0);
+        var rcvr = this.stackBigInt(1),
+            arg = this.stackBigInt(0);
         if (!this.success) return 0;
-        return this.pos32BitIntFor(rcvr & arg);
+        return this.objectFromBigInt(rcvr & arg);
     },
     doBitOr: function() {
-        var rcvr = this.stackPos32BitInt(1);
-        var arg = this.stackPos32BitInt(0);
+        var rcvr = this.stackBigInt(1),
+            arg = this.stackBigInt(0);
         if (!this.success) return 0;
-        return this.pos32BitIntFor(rcvr | arg);
+        return this.objectFromBigInt(rcvr | arg);
     },
     doBitXor: function() {
-        var rcvr = this.stackPos32BitInt(1);
-        var arg = this.stackPos32BitInt(0);
+        var rcvr = this.stackBigInt(1),
+            arg = this.stackBigInt(0);
         if (!this.success) return 0;
-        return this.pos32BitIntFor(rcvr ^ arg);
+        return this.objectFromBigInt(rcvr ^ arg);
     },
     doBitShift: function() {
-        // SmallInts are handled by the bytecode,
-        // so rcvr is a LargeInteger
-        var rcvr = this.stackPos32BitInt(1);
-        var arg = this.stackInteger(0);
+        var rcvr = this.stackBigInt(1),
+            arg = this.stackInteger(0);
         if (!this.success) return 0;
-        // we're not using safeShift() here because we want the full 32 bits
-        // and we know the receiver is unsigned
-        var result;
-        if (arg < 0) {
-            if (arg < -31) return 0; // JS would treat arg=32 as arg=0
-            result = rcvr >>> -arg;
-        } else {
-            if (arg > 31) {
-                this.success = false; // rcvr is never 0
-                return 0;
-            }
-            result = rcvr << arg;
-            // check for lost bits by seeing if computation is reversible
-            if ((result >>> arg) !== rcvr) {
-                this.success = false;
-                return 0;
-            }
-        }
-        return this.pos32BitIntFor(result);
+        return this.objectFromBigInt(arg >= 0 ? rcvr << BigInt(arg) : rcvr >> BigInt(-arg));
     },
     safeFDiv: function(dividend, divisor) {
         if (divisor === 0.0) {
@@ -794,23 +827,210 @@ Object.subclass('Squeak.Primitives',
             result *= Math.pow(2, Math.floor((exponent + i) / steps));
         return result;
     },
+
+    primitiveHashMultiply: function(argCount) {
+        if (argCount !== 0) return false;
+        var value = this.stackBigInt(0);
+        if (!this.success) return false;
+        var hash = Number((value * 1664525n) & 0xFFFFFFFn);
+        return this.popNandPushIfOK(argCount + 1, hash);
+    },
+    primitiveCompareBytes: function(argCount) {
+        // Pharo Spur primitive 156. Compare two byte/word-indexable objects for equality.
+        // The VM primitive is intentionally unordered: it only answers true/false.
+        if (argCount < 1) return false;
+        var left = this.vm.stackValue(1),
+            right = this.vm.stackValue(0);
+        if (left === right) return this.popNandPushBoolIfOK(2, true);
+        if (!this.compareBytesCompatible(left, right)) return false;
+        var leftBytes = this.bytesForUnorderedCompare(left),
+            rightBytes = this.bytesForUnorderedCompare(right);
+        if (!this.success) return false;
+        if (leftBytes.length !== rightBytes.length)
+            return this.popNandPushBoolIfOK(2, false);
+        for (var i = 0; i < leftBytes.length; i++)
+            if (leftBytes[i] !== rightBytes[i])
+                return this.popNandPushBoolIfOK(2, false);
+        return this.popNandPushBoolIfOK(2, true);
+    },
+    compareBytesCompatible: function(left, right) {
+        if (!left || !right || typeof left === "number" || typeof right === "number") {
+            this.success = false;
+            return false;
+        }
+        var leftIsBytes = !!(left.isBytes && left.isBytes()),
+            rightIsBytes = !!(right.isBytes && right.isBytes()),
+            leftIsWords = !!(left.isWords && left.isWords()),
+            rightIsWords = !!(right.isWords && right.isWords());
+        if ((leftIsBytes && rightIsBytes) || (leftIsWords && rightIsWords)) return true;
+        this.success = false;
+        return false;
+    },
+    bytesForUnorderedCompare: function(obj) {
+        if (obj.isBytes && obj.isBytes()) return obj.bytes || new Uint8Array(0);
+        if (obj.isWords && obj.isWords()) {
+            if (!obj.words) return new Uint8Array(0);
+            return new Uint8Array(obj.words.buffer, obj.words.byteOffset || 0, obj.words.length * 4);
+        }
+        this.success = false;
+        return new Uint8Array(0);
+    },
+    primitiveStringCompareWith: function(argCount) {
+        // Pharo Spur primitive 158: <string1> primitiveCompareWith: string2 [collated: order].
+        // It returns the raw byte difference at the first mismatch, or the length difference.
+        if (argCount !== 1 && argCount !== 2) return false;
+        var order = null;
+        if (argCount === 2) {
+            order = this.vm.stackValue(0);
+            if (!order || !(order.isBytes && order.isBytes()) || !order.bytes || order.bytes.length !== 256) {
+                this.success = false;
+                return false;
+            }
+        }
+        var string1 = this.vm.stackValue(argCount),
+            string2 = this.vm.stackValue(argCount - 1);
+        if (!string1 || !string2 || !(string1.isBytes && string1.isBytes()) || !(string2.isBytes && string2.isBytes())) {
+            this.success = false;
+            return false;
+        }
+        var bytes1 = string1.bytes || new Uint8Array(0),
+            bytes2 = string2.bytes || new Uint8Array(0),
+            min = Math.min(bytes1.length, bytes2.length),
+            result = 0;
+        for (var i = 0; i < min; i++) {
+            var c1 = order ? order.bytes[bytes1[i]] : bytes1[i],
+                c2 = order ? order.bytes[bytes2[i]] : bytes2[i];
+            if (c1 !== c2) { result = c1 - c2; break; }
+        }
+        if (result === 0) result = bytes1.length - bytes2.length;
+        return this.popNandPushIfOK(argCount + 1, this.objectFromBigInt(BigInt(result)));
+    },
+    stackBigInt: function(nDeep) {
+        var value = this.vm.stackValue(nDeep);
+        return this.bigIntFromObject(value);
+    },
+    bigIntFromObject: function(obj) {
+        if (typeof obj === "number") return BigInt(obj);
+        if (!obj || !obj.bytes) {
+            this.success = false;
+            return 0n;
+        }
+        var negative;
+        if (this.isA(obj, Squeak.splOb_ClassLargePositiveInteger)) negative = false;
+        else if (this.isA(obj, Squeak.splOb_ClassLargeNegativeInteger)) negative = true;
+        else {
+            this.success = false;
+            return 0n;
+        }
+        var result = 0n;
+        for (var i = obj.bytes.length - 1; i >= 0; i--)
+            result = (result << 8n) + BigInt(obj.bytes[i]);
+        return negative ? -result : result;
+    },
+    objectFromBigInt: function(value) {
+        var minSmall = this.vm.image.is64Bit ? -(1n << 53n) : BigInt(Squeak.MinSmallInt),
+            maxSmall = this.vm.image.is64Bit ? (1n << 53n) - 1n : BigInt(Squeak.MaxSmallInt);
+        if (value >= minSmall && value <= maxSmall) return Number(value);
+        var negative = value < 0n,
+            magnitude = negative ? -value : value,
+            bytes = [];
+        while (magnitude > 0n) {
+            bytes.push(Number(magnitude & 255n));
+            magnitude >>= 8n;
+        }
+        var lgIntClassIndex = negative ? Squeak.splOb_ClassLargeNegativeInteger : Squeak.splOb_ClassLargePositiveInteger,
+            lgIntClass = this.vm.specialObjects[lgIntClassIndex],
+            lgIntObj = this.vm.instantiateClass(lgIntClass, bytes.length);
+        for (var i = 0; i < bytes.length; i++)
+            lgIntObj.bytes[i] = bytes[i];
+        lgIntObj.dirty = true;
+        return lgIntObj;
+    },
+    floorDivBigInt: function(dividend, divisor) {
+        var quotient = dividend / divisor,
+            remainder = dividend % divisor;
+        if (remainder !== 0n && ((remainder > 0n) !== (divisor > 0n))) quotient -= 1n;
+        return quotient;
+    },
+    primitiveBinaryBigInt: function(argCount, op) {
+        var receiver = this.stackBigInt(1),
+            argument = this.stackBigInt(0);
+        if (!this.success) return false;
+        var result = op.call(this, receiver, argument);
+        return this.popNandPushIfOK(argCount + 1, result == null ? null : this.objectFromBigInt(result));
+    },
+    primitiveAddLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) { return receiver + argument; });
+    },
+    primitiveSubtractLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) { return receiver - argument; });
+    },
+    primitiveMultiplyLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) { return receiver * argument; });
+    },
+    primitiveDivideLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) {
+            if (argument === 0n || receiver % argument !== 0n) return null;
+            return receiver / argument;
+        });
+    },
+    primitiveDivLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) {
+            if (argument === 0n) return null;
+            return this.floorDivBigInt(receiver, argument);
+        });
+    },
+    primitiveModLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) {
+            if (argument === 0n) return null;
+            return receiver - this.floorDivBigInt(receiver, argument) * argument;
+        });
+    },
+    primitiveQuoLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) {
+            if (argument === 0n) return null;
+            return receiver / argument;
+        });
+    },
+    primitiveRemLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) {
+            if (argument === 0n) return null;
+            return receiver % argument;
+        });
+    },
+    primitiveBitAndLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) { return receiver & argument; });
+    },
+    primitiveBitOrLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) { return receiver | argument; });
+    },
+    primitiveBitXorLargeIntegers: function(argCount) {
+        return this.primitiveBinaryBigInt(argCount, function(receiver, argument) { return receiver ^ argument; });
+    },
+    primitiveBitShiftLargeIntegers: function(argCount) {
+        var receiver = this.stackBigInt(1),
+            shift = this.stackInteger(0);
+        if (!this.success) return false;
+        var result = shift >= 0 ? receiver << BigInt(shift) : receiver >> BigInt(-shift);
+        return this.popNandPushIfOK(argCount + 1, this.objectFromBigInt(result));
+    },
     primitiveLessThanLargeIntegers: function(argCount) {
-        return this.popNandPushBoolIfOK(argCount+1, this.stackSigned53BitInt(1) < this.stackSigned53BitInt(0));
+        return this.popNandPushBoolIfOK(argCount+1, this.stackBigInt(1) < this.stackBigInt(0));
     },
     primitiveGreaterThanLargeIntegers: function(argCount) {
-        return this.popNandPushBoolIfOK(argCount+1, this.stackSigned53BitInt(1) > this.stackSigned53BitInt(0));
+        return this.popNandPushBoolIfOK(argCount+1, this.stackBigInt(1) > this.stackBigInt(0));
     },
     primitiveLessOrEqualLargeIntegers: function(argCount) {
-        return this.popNandPushBoolIfOK(argCount+1, this.stackSigned53BitInt(1) <= this.stackSigned53BitInt(0));
+        return this.popNandPushBoolIfOK(argCount+1, this.stackBigInt(1) <= this.stackBigInt(0));
     },
     primitiveGreaterOrEqualLargeIntegers: function(argCount) {
-        return this.popNandPushBoolIfOK(argCount+1, this.stackSigned53BitInt(1) >= this.stackSigned53BitInt(0));
+        return this.popNandPushBoolIfOK(argCount+1, this.stackBigInt(1) >= this.stackBigInt(0));
     },
     primitiveEqualLargeIntegers: function(argCount) {
-        return this.popNandPushBoolIfOK(argCount+1, this.stackSigned53BitInt(1) === this.stackSigned53BitInt(0));
+        return this.popNandPushBoolIfOK(argCount+1, this.stackBigInt(1) === this.stackBigInt(0));
     },
     primitiveNotEqualLargeIntegers: function(argCount) {
-        return this.popNandPushBoolIfOK(argCount+1, this.stackSigned53BitInt(1) !== this.stackSigned53BitInt(0));
+        return this.popNandPushBoolIfOK(argCount+1, this.stackBigInt(1) !== this.stackBigInt(0));
     },
 },
 'utils', {
@@ -1044,7 +1264,7 @@ Object.subclass('Squeak.Primitives',
             if (info.convertChars) return this.charFromInt(array.bytes[index-1] & 0xFF);
             else return array.bytes[index-1] & 0xFF;
         // methods must simulate Squeak's method indexing
-        var offset = array.pointersSize() * 4;
+        var offset = array.pointersSize() * (this.vm.image.bytesPerWord || (this.vm.image.is64Bit ? 8 : 4));
         if (index-1-offset < 0) {this.success = false; return array;} //reading lits as bytes
         return array.bytes[index-1-offset] & 0xFF;
     },
@@ -1108,7 +1328,7 @@ Object.subclass('Squeak.Primitives',
         if (array.isBytes())  // bytes...
             {array.bytes[index-1] = intToPut; return objToPut;}
         // methods must simulate Squeak's method indexing
-        var offset = array.pointersSize() * 4;
+        var offset = array.pointersSize() * (this.vm.image.bytesPerWord || (this.vm.image.is64Bit ? 8 : 4));
         if (index-1-offset < 0) {this.success = false; return array;} //writing lits as bytes
         array.bytes[index-1-offset] = intToPut;
         return objToPut;
@@ -1256,6 +1476,14 @@ Object.subclass('Squeak.Primitives',
         this.vm.image.fullGC("primitive");
         var bytes = this.vm.image.bytesLeft();
         return this.popNandPushIfOK(argCount+1, this.makeLargeIfNeeded(bytes));
+    },
+    primitiveFetchNextMourner: function(argCount) {
+        var mourner = this.vm.image.dequeueMourner && this.vm.image.dequeueMourner();
+        if (!mourner) {
+            this.vm.primFailCode = Squeak.PrimErrNotFound;
+            return false;
+        }
+        return this.popNandPushIfOK(argCount + 1, mourner);
     },
     primitivePartialGC: function(argCount) {
         var young = this.vm.image.partialGC("primitive");
@@ -1437,6 +1665,8 @@ Object.subclass('Squeak.Primitives',
         var header = this.stackInteger(0);
         var bytecodeCount = this.stackInteger(1);
         if (!this.success) return 0;
+        if (this.vm.image && this.vm.image.is64Bit && this.vm.image.isSpur && this.vm.image.multipleByteCodeSetsActive && header >= 0)
+            header = header | 0x80000000;
         var method = this.vm.instantiateClass(this.vm.stackValue(2), bytecodeCount);
         method.pointers = [header];
         var litCount = method.methodNumLits();
@@ -1860,7 +2090,7 @@ Object.subclass('Squeak.Primitives',
     },
     registerSemaphore: function(specialObjIndex) {
         var sema = this.vm.top();
-        if (this.isA(sema, Squeak.splOb_ClassSemaphore))
+        if (this.isKindOf(sema, Squeak.splOb_ClassSemaphore))
             this.vm.specialObjects[specialObjIndex] = sema;
         else
             this.vm.specialObjects[specialObjIndex] = this.vm.nilObj;
@@ -1868,7 +2098,7 @@ Object.subclass('Squeak.Primitives',
     },
     primitiveWait: function() {
         var sema = this.vm.top();
-        if (!this.isA(sema, Squeak.splOb_ClassSemaphore)) return false;
+        if (!this.isKindOf(sema, Squeak.splOb_ClassSemaphore)) return false;
         var excessSignals = sema.pointers[Squeak.Semaphore_excessSignals];
         if (excessSignals > 0)
             sema.pointers[Squeak.Semaphore_excessSignals] = excessSignals - 1;
@@ -1880,7 +2110,7 @@ Object.subclass('Squeak.Primitives',
     },
     primitiveSignal: function() {
         var sema = this.vm.top();
-        if (!this.isA(sema, Squeak.splOb_ClassSemaphore)) return false;
+        if (!this.isKindOf(sema, Squeak.splOb_ClassSemaphore)) return false;
         this.synchronousSignal(sema);
         return true;
     },
@@ -1893,7 +2123,7 @@ Object.subclass('Squeak.Primitives',
         return;
     },
     signalAtMilliseconds: function(sema, msTime) {
-        if (this.isA(sema, Squeak.splOb_ClassSemaphore)) {
+        if (this.isKindOf(sema, Squeak.splOb_ClassSemaphore)) {
             this.vm.specialObjects[Squeak.splOb_TheTimerSemaphore] = sema;
             this.vm.nextWakeupTick = msTime;
         } else {
@@ -1980,6 +2210,114 @@ Object.subclass('Squeak.Primitives',
     },
 },
 'vm functions', {
+    primitiveGetCurrentWorkingDirectory: function(argCount) {
+        var cwd = (typeof process !== "undefined" && process.cwd) ? process.cwd() : Squeak.vmPath || "/";
+        return this.popNandPushIfOK(argCount + 1, this.makeStString(cwd));
+    },
+    primitiveGetenv: function(argCount) {
+        // Pharo asks this empty-module named primitive before falling back to
+        // UnixPlatform FFI getenv. Answer nil for absent variables, matching
+        // the native VM primitive.
+        if (argCount !== 1) return false;
+        var keyObj = this.stackNonInteger(0);
+        if (!this.success || !keyObj || !keyObj.bytesAsString) return false;
+        var key = keyObj.bytesAsString();
+        var value = Squeak.getEnv ? Squeak.getEnv(key) : undefined;
+        return this.popNandPushIfOK(argCount + 1, value === undefined ? this.vm.nilObj : this.makeStString(String(value)));
+    },
+    primitiveInterpreterSourceVersion: function(argCount) {
+        return this.popNandPushIfOK(argCount + 1, this.makeStString(Squeak.vmInterpreterVersion || Squeak.vmVersion || "SqueakJS"));
+    },
+    primitiveInitilizeCallbacks: function(argCount) {
+        // Empty-module spelling used by Pharo's callback VM primitives.
+        if (!this.ffi_primitiveInitilizeCallbacks) return false;
+        return this.ffi_primitiveInitilizeCallbacks(argCount);
+    },
+    primitiveInitializeCallbacks: function(argCount) {
+        if (!this.ffi_primitiveInitializeCallbacks) return false;
+        return this.ffi_primitiveInitializeCallbacks(argCount);
+    },
+    primitiveFFIAllocate: function(argCount) {
+        if (!this.ffi_primitiveFFIAllocate) return false;
+        return this.ffi_primitiveFFIAllocate(argCount);
+    },
+    primitiveFFIFree: function(argCount) {
+        if (!this.ffi_primitiveFFIFree) return false;
+        return this.ffi_primitiveFFIFree(argCount);
+    },
+    primitiveFFIIntegerAt: function(argCount) {
+        if (!this.ffi_primitiveFFIIntegerAt) return false;
+        return this.ffi_primitiveFFIIntegerAt(argCount);
+    },
+    primitiveFFIIntegerAtPut: function(argCount) {
+        if (!this.ffi_primitiveFFIIntegerAtPut) return false;
+        return this.ffi_primitiveFFIIntegerAtPut(argCount);
+    },
+    primitiveFFIDoubleAtPut: function(argCount) {
+        if (!this.ffi_primitiveFFIDoubleAtPut) return false;
+        return this.ffi_primitiveFFIDoubleAtPut(argCount);
+    },
+    primitiveFFIGetLastError: function(argCount) {
+        if (!this.ffi_primitiveFFIGetLastError) return false;
+        return this.ffi_primitiveFFIGetLastError(argCount);
+    },
+    primitiveFillBasicType: function(argCount) {
+        if (!this.ffi_primitiveFillBasicType) return false;
+        return this.ffi_primitiveFillBasicType(argCount);
+    },
+    primitiveTypeByteSize: function(argCount) {
+        if (!this.ffi_primitiveTypeByteSize) return false;
+        return this.ffi_primitiveTypeByteSize(argCount);
+    },
+    primitiveGetSameThreadRunnerAddress: function(argCount) {
+        if (!this.ffi_primitiveGetSameThreadRunnerAddress) return false;
+        return this.ffi_primitiveGetSameThreadRunnerAddress(argCount);
+    },
+    primitiveDefineFunction: function(argCount) {
+        if (!this.ffi_primitiveDefineFunction) return false;
+        return this.ffi_primitiveDefineFunction(argCount);
+    },
+    primitiveFreeDefinition: function(argCount) {
+        if (!this.ffi_primitiveFreeDefinition) return false;
+        return this.ffi_primitiveFreeDefinition(argCount);
+    },
+    primitiveSameThreadCallout: function(argCount) {
+        if (!this.ffi_primitiveSameThreadCallout) return false;
+        return this.ffi_primitiveSameThreadCallout(argCount);
+    },
+    primitiveGetAddressOfOOP: function(argCount) {
+        if (!this.ffi_primitiveGetAddressOfOOP) return false;
+        return this.ffi_primitiveGetAddressOfOOP(argCount);
+    },
+    primitiveStoreUInt8IntoExternalAddress: function(argCount) {
+        if (!this.ffi_primitiveStoreUInt8IntoExternalAddress) return false;
+        return this.ffi_primitiveStoreUInt8IntoExternalAddress(argCount);
+    },
+    primitiveLoadSymbolFromModule: function(argCount) {
+        // Minimal dlsym-style shim for Pharo FFI startup.  We do not load native
+        // shared libraries; instead we resolve against registered JavaScript
+        // external modules and return a fake ExternalAddress handle that the
+        // existing FFI callout layer can map back to a JS function.
+        if (argCount !== 2 || !this.ffiMakeStExternalAddress) return false;
+        var symbolObj = this.stackNonInteger(1), moduleObj = this.vm.stackValue(0);
+        if (!this.success || !symbolObj || !symbolObj.bytesAsString) return false;
+        var symbolName = symbolObj.bytesAsString();
+        var moduleName = (!moduleObj || moduleObj.isNil) ? "libc" : (moduleObj.bytesAsString ? moduleObj.bytesAsString() : null);
+        if (moduleName === null) return false;
+        var modInfo = this.ffiResolveModuleAndName ? this.ffiResolveModuleAndName(moduleName) : { moduleName: moduleName, module: this.loadedModules[moduleName] || Squeak.externalModules[moduleName] };
+        var mod = modInfo && modInfo.module;
+        if (!mod && modInfo && modInfo.moduleName) {
+            mod = this.loadModule(modInfo.moduleName);
+            this.loadedModules[modInfo.moduleName] = mod;
+        }
+        if (this.ffiTraceCall) this.ffiTraceCall("lookup", modInfo && modInfo.moduleName || moduleName, symbolName, []);
+        if (!mod || typeof mod[symbolName] !== "function") return false;
+        var handle = this.ffiLookupFunc(mod, symbolName);
+        if (!handle) return false;
+        var extAddr = this.ffiMakeStExternalAddress(handle);
+        extAddr.jsData = { moduleName: modInfo.moduleName || moduleName, libraryName: moduleName, symbolName: symbolName, handle: handle };
+        return this.popNandPushIfOK(argCount + 1, extAddr);
+    },
     primitiveGetAttribute: function(argCount) {
         var attr = this.stackInteger(0);
         if (!this.success) return false;
@@ -1987,9 +2325,18 @@ Object.subclass('Squeak.Primitives',
             vmOptions = this.display.vmOptions,
             value = null;
         switch (attr) {
-            case 0: value = (argv && argv[0]) || this.filenameToSqueak(Squeak.vmPath + Squeak.vmFile); break;
-            case 1: value = (argv && argv[1]) || this.display.documentName; break; // 1.x images want document here
-            case 2: value = (argv && argv[2]) || this.display.documentName; break; // later images want document here
+            case 0:
+                if (argv) { if (argv.length <= 0) return false; value = argv[0]; }
+                else value = this.filenameToSqueak(Squeak.vmPath + Squeak.vmFile);
+                break;
+            case 1:
+                if (argv) { if (argv.length <= 1) return false; value = argv[1]; }
+                else value = this.display.documentName;
+                break; // 1.x images want document here
+            case 2:
+                if (argv) { if (argv.length <= 2) return false; value = argv[2]; }
+                else value = this.display.documentName;
+                break; // later images want document here
             case 1001: value = this.vm.options.unix ? "unix" : Squeak.platformName; break;
             case 1002: value = Squeak.osVersion; break;
             case 1003: value = Squeak.platformSubtype; break;
@@ -2077,7 +2424,7 @@ Object.subclass('Squeak.Primitives',
             // 37   number of marked objects for Roots of the world, not including Root Table entries for current IGC/FGC (read-only)
             // 38   milliseconds taken by current IGC (read-only)
             // 39   Number of finalization signals for Weak Objects pending when current IGC/FGC completed (read-only)
-            case 40: return 4; // BytesPerWord for this image
+            case 40: return this.vm.image.bytesPerWord || (this.vm.image.is64Bit ? 8 : 4); // BytesPerWord for this image
             case 41: return this.vm.image.formatVersion();
             //42    number of stack pages in use (Cog Stack VM only, otherwise nil)
             //43    desired number of stack pages (stored in image file header, max 65535; Cog VMs only, otherwise nil)
@@ -2164,6 +2511,7 @@ Object.subclass('Squeak.Primitives',
         // Flush any files if files are supported
         if (Squeak.flushAllFiles)
             Squeak.flushAllFiles();
+        if (argCount > 0) this.vm.popN(argCount);
         this.display.quitFlag = true;
         this.vm.breakNow("quit");
         return true;

@@ -114,7 +114,7 @@ Object.subclass('Squeak.Interpreter',
         if (smalltalkClass === "SmalltalkImage") {
             var globals = smalltalk.pointers[0],
                 globalsClass = globals.sqClass.className();
-            if (globalsClass === "SystemDictionary")
+            if (globalsClass === "SystemDictionary" || globalsClass === "SystemEnvironment")
                 return function() { return globals.pointers[1].pointers; };
             if (globalsClass === "Environment")
                 return function() { return globals.pointers[2].pointers[1].pointers; };
@@ -199,6 +199,144 @@ Object.subclass('Squeak.Interpreter',
             }
 
         }, this);
+        this.hackPharo14ThreadedFFICalloutAPI();
+        this.hackLargeIntegerHashForBoxed64BitSmallIntegers();
+    },
+    findClassVariable: function(classObj, variableName) {
+        if (!classObj || !classObj.pointers) return null;
+        // In modern Pharo class objects, classPool is a Dictionary stored after
+        // name/subclasses.  The exact layout moved over time, so scan pointer
+        // fields for dictionary-shaped objects instead of depending on a single
+        // index.  Dictionary entries in Pharo 14 are ClassVariable objects whose
+        // first slot is the variable name and whose second slot is the value.
+        var seen = [];
+        function scan(obj, depth) {
+            if (!obj || obj.isNil || !obj.pointers || depth > 4) return null;
+            if (seen.indexOf(obj) >= 0) return null;
+            seen.push(obj);
+            var clsName = obj.sqClass && obj.sqClass.className && obj.sqClass.className();
+            if ((clsName === "ClassVariable" || clsName === "GlobalVariable" || clsName === "LiteralVariable")
+                    && obj.pointers[0] && obj.pointers[0].bytesAsString
+                    && obj.pointers[0].bytesAsString() === variableName)
+                return obj;
+            for (var i = 0; i < obj.pointers.length; i++) {
+                var found = scan(obj.pointers[i], depth + 1);
+                if (found) return found;
+            }
+            return null;
+        }
+        return scan(classObj, 0);
+    },
+    setClassVariableValue: function(className, variableName, valueObj) {
+        var classObj = this.globalNamed(className),
+            variable = this.findClassVariable(classObj, variableName);
+        if (!variable || !variable.pointers || variable.pointers.length < 2) return false;
+        if (variable.pointers[1] === valueObj) return "already";
+        variable.pointers[1] = valueObj;
+        variable.dirty = true;
+        classObj.dirty = true;
+        return true;
+    },
+    findMethodSlot: function(className, selectorName) {
+        var found = null;
+        this.allMethodsDo(function(classObj, methodObj, selectorObj) {
+            if (found) return true;
+            if (className !== classObj.className()) return false;
+            if (selectorName.length !== selectorObj.bytesSize() || selectorName !== selectorObj.bytesAsString()) return false;
+            var mdict = classObj.pointers[1], methodsArray = mdict && mdict.pointers && mdict.pointers[1];
+            if (!methodsArray || !methodsArray.pointers) return false;
+            for (var i = 0; i < methodsArray.pointers.length; i++)
+                if (methodsArray.pointers[i] === methodObj) {
+                    found = { classObj: classObj, mdict: mdict, methodsArray: methodsArray, index: i, method: methodObj, selector: selectorObj };
+                    return true;
+                }
+            return false;
+        });
+        return found;
+    },
+    replaceMethodWithSelector: function(targetClassName, targetSelectorName, sourceClassName, sourceSelectorName) {
+        var target = this.findMethodSlot(targetClassName, targetSelectorName),
+            source = this.findMethodSlot(sourceClassName, sourceSelectorName);
+        if (!target || !source || !source.method || !target.methodsArray) return false;
+        if (target.method === source.method) return "already";
+        target.methodsArray.pointers[target.index] = source.method;
+        target.methodsArray.dirty = true;
+        target.mdict.dirty = true;
+        target.classObj.dirty = true;
+        this.flushMethodCacheForSelector(target.selector);
+        return true;
+    },
+    replaceMethodWith: function(targetClassName, selectorName, sourceClassName) {
+        return this.replaceMethodWithSelector(targetClassName, selectorName, sourceClassName, selectorName);
+    },
+    hackPharo14ThreadedFFICalloutAPI: function() {
+        // Pharo 14's SDL2 startup can reach the UFFI callout builder before the
+        // image has freshly derived the global callout API class.  If the
+        // FFICalloutAPI class variable is stale, the abstract FFICalloutMethodBuilder
+        // is used and raises subclassResponsibility for #createFFICalloutLiteralFromSpec:.
+        // SqueakJS implements the ThreadedFFI primitives, so force UFFI to use the
+        // TFFI builder and reset backend detection so it is recomputed after startup.
+        var tfCalloutAPI = this.globalNamed("TFCalloutAPI"),
+            tffiBackendClass = this.globalNamed("TFFIBackend");
+        if (!tfCalloutAPI || !tfCalloutAPI.pointers || !tffiBackendClass || !tffiBackendClass.pointers) return;
+        var tffiBackend = this.instantiateClass(tffiBackendClass, 0);
+        // Do not merely reset FFIBackend Current to nil.  During browser interactive
+        // startup, SDL2 string marshalling can ask ExternalAddress class>>allocate:
+        // before the image has recomputed Current, and a stale NullFFIBackend then
+        // fails primitiveFFIAllocate.  Pin Current to a concrete TFFIBackend instance.
+        var changedAPI = this.setClassVariableValue("FFICalloutAPI", "CalloutAPIClass", tfCalloutAPI),
+            changedBackend = this.setClassVariableValue("FFIBackend", "Current", tffiBackend),
+            patchedNullMethods = [],
+            nullFallbackSelectors = [
+                "allocate:", "free:", "lookupCallbackByAddress:",
+                "integerOfObject:at:size:signed:", "integerOfObject:at:put:size:signed:",
+                "on:float32At:", "on:float32At:put:", "on:float64At:", "on:float64At:put:"
+            ];
+        // Some browser startup paths keep or reconstruct a NullFFIBackend reference
+        // before FFIBackend Current has been observed again from Smalltalk.  SDL2 string
+        // marshalling can then send allocation and symbol-loading messages to
+        // NullFFIBackend.  Native Pharo never reaches this abstract fallback when
+        // ThreadedFFI is available, so make the fallback methods execute the concrete
+        // TFFI primitives too.
+        for (var i = 0; i < nullFallbackSelectors.length; i++) {
+            var selector = nullFallbackSelectors[i], patched = this.replaceMethodWith("NullFFIBackend", selector, "TFFIBackend");
+            if (patched) patchedNullMethods.push(selector + (patched === "already" ? " already" : ""));
+        }
+        var patchedLoadSymbol = this.replaceMethodWithSelector("NullFFIBackend", "loadSymbol:module:", "TFFIBackend", "primLoadSymbol:module:");
+        if (patchedLoadSymbol) patchedNullMethods.push("loadSymbol:module:" + (patchedLoadSymbol === "already" ? " already" : ""));
+        if (changedAPI || changedBackend || patchedNullMethods.length) {
+            var parts = [];
+            if (changedAPI === true) parts.push("FFICalloutAPI CalloutAPIClass -> TFCalloutAPI");
+            if (changedAPI === "already") parts.push("FFICalloutAPI CalloutAPIClass already TFCalloutAPI");
+            if (changedBackend === true) parts.push("FFIBackend Current -> TFFIBackend");
+            if (changedBackend === "already") parts.push("FFIBackend Current already TFFIBackend");
+            if (patchedNullMethods.length) parts.push("NullFFIBackend fallbacks -> TFFIBackend primitives [" + patchedNullMethods.join(", ") + "]");
+            console.warn("Hacking " + parts.join(", "));
+        }
+    },
+    hackLargeIntegerHashForBoxed64BitSmallIntegers: function() {
+        if (!this.image.is64Bit) return;
+        try {
+            var smallHash = this.findMethod("SmallInteger>>hash"),
+                largeHash = this.findMethod("LargeInteger>>hash");
+            if (!smallHash || !largeHash || !smallHash.bytes || !largeHash.bytes) return;
+            if (largeHash.bytes[0] === smallHash.bytes[0]
+                    && largeHash.bytes[1] === smallHash.bytes[1]
+                    && largeHash.bytes[2] === smallHash.bytes[2]
+                    && largeHash.pointers[1] === smallHash.pointers[1]) return;
+            if (largeHash.bytes[0] !== 0x4C || largeHash.bytes[1] !== 0x80) {
+                console.warn("Not hacking LargeInteger>>hash");
+                return;
+            }
+            largeHash.pointers[1] = smallHash.pointers[1];
+            largeHash.bytes[0] = smallHash.bytes[0];
+            largeHash.bytes[1] = smallHash.bytes[1];
+            largeHash.bytes[2] = smallHash.bytes[2];
+            largeHash.dirty = true;
+            console.warn("Hacking LargeInteger>>hash");
+        } catch (error) {
+            console.error("Failed to hack LargeInteger>>hash with error " + error);
+        }
     },
 },
 'interpreting', {
@@ -214,7 +352,7 @@ Object.subclass('Squeak.Interpreter',
             this.method.compiled(this);
             return;
         }
-        if (this.method.methodSignFlag()) {
+        if (this.method.methodSignFlag() || this.method.forceSista) {
             return this.interpretOneSistaWithExtensions(singleStep, 0, 0);
         }
         var Squeak = this.Squeak; // avoid dynamic lookup of "Squeak" in Lively
@@ -359,9 +497,9 @@ Object.subclass('Squeak.Interpreter',
             case 0xBD: this.success = true;
                 if (!this.pop2AndPushIntResult(this.div(this.stackInteger(1),this.stackInteger(0)))) this.sendSpecial(b&0xF); return;  // Divide //
             case 0xBE: this.success = true;
-                if (!this.pop2AndPushIntResult(this.stackInteger(1) & this.stackInteger(0))) this.sendSpecial(b&0xF); return; // bitAnd:
+                if (!this.pop2AndPushIntResult(this.quickBitAnd(this.stackInteger(1), this.stackInteger(0)))) this.sendSpecial(b&0xF); return; // bitAnd:
             case 0xBF: this.success = true;
-                if (!this.pop2AndPushIntResult(this.stackInteger(1) | this.stackInteger(0))) this.sendSpecial(b&0xF); return; // bitOr:
+                if (!this.pop2AndPushIntResult(this.quickBitOr(this.stackInteger(1), this.stackInteger(0)))) this.sendSpecial(b&0xF); return; // bitOr:
 
             // at:, at:put:, size, next, nextPut:, ...
             case 0xC0: case 0xC1: case 0xC2: case 0xC3: case 0xC4: case 0xC5: case 0xC6: case 0xC7:
@@ -473,9 +611,9 @@ Object.subclass('Squeak.Interpreter',
             case 0x6D: this.success = true;
                 if (!this.pop2AndPushIntResult(this.div(this.stackInteger(1),this.stackInteger(0)))) this.sendSpecial(b&0xF); return;  // Divide //
             case 0x6E: this.success = true;
-                if (!this.pop2AndPushIntResult(this.stackInteger(1) & this.stackInteger(0))) this.sendSpecial(b&0xF); return; // bitAnd:
+                if (!this.pop2AndPushIntResult(this.quickBitAnd(this.stackInteger(1), this.stackInteger(0)))) this.sendSpecial(b&0xF); return; // bitAnd:
             case 0x6F: this.success = true;
-                if (!this.pop2AndPushIntResult(this.stackInteger(1) | this.stackInteger(0))) this.sendSpecial(b&0xF); return; // bitOr:
+                if (!this.pop2AndPushIntResult(this.quickBitOr(this.stackInteger(1), this.stackInteger(0)))) this.sendSpecial(b&0xF); return; // bitOr:
 
             // at:, at:put:, size, next, nextPut:, ...
             case 0x70: case 0x71: case 0x72: case 0x73: case 0x74: case 0x75: case 0x76: case 0x77:
@@ -1340,10 +1478,10 @@ Object.subclass('Squeak.Interpreter',
     encodeSqueakPC: function(intPC, method) {
         // Squeak pc is offset by header and literals
         // and 1 for z-rel addressing
-        return intPC + method.pointers.length * 4 + 1;
+        return intPC + method.pointers.length * (this.image.bytesPerWord || (this.image.is64Bit ? 8 : 4)) + 1;
     },
     decodeSqueakPC: function(squeakPC, method) {
-        return squeakPC - method.pointers.length * 4 - 1;
+        return squeakPC - method.pointers.length * (this.image.bytesPerWord || (this.image.is64Bit ? 8 : 4)) - 1;
     },
     encodeSqueakSP: function(intSP) {
         // sp is offset by tempFrameStart, -1 for z-rel addressing
@@ -1441,7 +1579,7 @@ Object.subclass('Squeak.Interpreter',
         return 0;
     },
     pop2AndPushIntResult: function(intResult) {// returns success boolean
-        if (this.success && this.canBeSmallInt(intResult)) {
+        if (this.success && intResult !== Squeak.NonSmallInt && this.canBeSmallInt(intResult)) {
             this.popNandPush(2, intResult);
             return true;
         }
@@ -1453,7 +1591,7 @@ Object.subclass('Squeak.Interpreter',
                 this.popNandPush(2, this.primHandler.makeFloat(numResult));
                 return true;
             }
-            if (numResult >= Squeak.MinSmallInt && numResult <= Squeak.MaxSmallInt) {
+            if (this.canBeSmallInt(numResult)) {
                 this.popNandPush(2, numResult);
                 return true;
             }
@@ -1486,7 +1624,9 @@ Object.subclass('Squeak.Interpreter',
         return obj.sqClass;
     },
     canBeSmallInt: function(anInt) {
-        return (anInt >= Squeak.MinSmallInt) && (anInt <= Squeak.MaxSmallInt);
+        var min = this.image.is64Bit ? -Math.pow(2, 53) : Squeak.MinSmallInt,
+            max = this.image.is64Bit ? Math.pow(2, 53) - 1 : Squeak.MaxSmallInt;
+        return Number.isInteger(anInt) && anInt >= min && anInt <= max;
     },
     isSmallInt: function(object) {
         return typeof object === "number";
@@ -1511,22 +1651,29 @@ Object.subclass('Squeak.Interpreter',
         if (arg === 0) return Squeak.NonSmallInt;  // fail if divide by zero
         return rcvr - Math.floor(rcvr/arg) * arg;
     },
+    smallIntResultFromBigInt: function(result) {
+        var min = this.image.is64Bit ? -(1n << 53n) : BigInt(Squeak.MinSmallInt),
+            max = this.image.is64Bit ? (1n << 53n) - 1n : BigInt(Squeak.MaxSmallInt);
+        if (result < min || result > max) return Squeak.NonSmallInt;
+        return Number(result);
+    },
+    quickBitAnd: function(a, b) {
+        if (!this.success) return Squeak.NonSmallInt;
+        return this.smallIntResultFromBigInt(BigInt(a) & BigInt(b));
+    },
+    quickBitOr: function(a, b) {
+        if (!this.success) return Squeak.NonSmallInt;
+        return this.smallIntResultFromBigInt(BigInt(a) | BigInt(b));
+    },
     safeShift: function(smallInt, shiftCount) {
-        // must only be used if smallInt is actually a SmallInt!
-        // the logic is complex because JS shifts only up to 31 bits
-        // and treats e.g. 1<<32 as 1<<0, so we have to do our own checks
-        if (shiftCount < 0) {
-            if (shiftCount < -31) return smallInt < 0 ? -1 : 0;
-            // this would wrongly return a negative result if
-            // smallInt >= 0x80000000, but the largest smallInt
-            // is 0x3FFFFFFF so we're ok
-            return smallInt >> -shiftCount; // OK to lose bits shifting right
-        }
-        if (shiftCount > 31) return smallInt === 0 ? 0 : Squeak.NonSmallInt;
-        var shifted = smallInt << shiftCount;
-        // check for lost bits by seeing if computation is reversible
-        if ((shifted>>shiftCount) !== smallInt) return Squeak.NonSmallInt; // fail
-        return shifted; // caller will check if still within SmallInt range
+        // must only be used if both operands are SmallIntegers. Use BigInt because
+        // JavaScript bitwise operators truncate to signed 32-bit values, which is
+        // wrong for 64-bit Pharo SmallIntegers and high-bit bitmap color patterns.
+        if (!this.success) return Squeak.NonSmallInt;
+        var result = shiftCount >= 0
+            ? BigInt(smallInt) << BigInt(shiftCount)
+            : BigInt(smallInt) >> BigInt(-shiftCount);
+        return this.smallIntResultFromBigInt(result);
     },
 },
 'utils',

@@ -26,7 +26,7 @@ Object.extend(Squeak.Primitives.prototype,
     initPlugins: function() {
         Object.extend(this.builtinModules, {
             JavaScriptPlugin:       this.findPluginFunctions("js_"),
-            FilePlugin:             this.findPluginFunctions("", "primitive(Disable)?(File|Directory)"),
+            FilePlugin:             this.findPluginFunctions("", "primitive(Disable)?(File|Directory|Connect|WaitForData)"),
             DropPlugin:             this.findPluginFunctions("", "primitiveDropRequest"),
             SoundPlugin:            this.findPluginFunctions("snd_"),
             JPEGReadWriter2Plugin:  this.findPluginFunctions("jpeg2_"),
@@ -37,7 +37,11 @@ Object.extend(Squeak.Primitives.prototype,
                 primitiveGetUntrustedUserDirectory: this.fakePrimitive.bind(this, "SecurityPlugin.primitiveGetUntrustedUserDirectory", "/SqueakJS"),
             },
             LocalePlugin: {
-                primitiveTimezoneOffset: this.fakePrimitive.bind(this, "LocalePlugin.primitiveTimezoneOffset", 0),
+                primitiveTimezoneOffset: function(argCount) {
+                    // Native LocalePlugin answers minutes east of GMT. JavaScript's
+                    // getTimezoneOffset answers minutes west of UTC, so invert it.
+                    return this.popNandPushIfOK(argCount + 1, -new Date().getTimezoneOffset());
+                }.bind(this),
             },
         });
         Object.extend(this.patchModules, {

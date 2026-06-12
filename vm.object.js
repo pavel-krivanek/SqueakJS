@@ -306,7 +306,7 @@ Object.subclass('Squeak.Object',
         if (fmt < 6) return this.pointersSize() - this.instSize(); // pointers
         if (fmt < 8) return this.wordsSize(); // words
         if (fmt < 12) return this.bytesSize(); // bytes
-        return this.bytesSize() + (4 * this.pointersSize()); // methods
+        return this.bytesSize() + ((primHandler.vm.image.bytesPerWord || (primHandler.vm.image.is64Bit ? 8 : 4)) * this.pointersSize()); // methods
     },
     floatData: function() {
         var buffer = new ArrayBuffer(8);

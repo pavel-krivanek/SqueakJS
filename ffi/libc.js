@@ -64,6 +64,14 @@ function libc() {
 
 function registerLibC() {
     if (typeof Squeak === "object" && Squeak.registerExternalModule) {
+        // Pharo 14 browser support installs a richer libc/libm/libdl registry in
+        // vm.plugins.ffi.js before this legacy demo module is imported by
+        // squeak.js.  Do not clobber that registry: Pharo's ThreadedFFI symbol
+        // lookup canonicalizes libc.so.6 to the "libc" external module, and
+        // replacing it here would remove symbols such as memcpy that startup
+        // needs for C-string marshalling.
+        var existing = Squeak.externalModules && Squeak.externalModules.libc;
+        if (existing && typeof existing.memcpy === "function") return;
         Squeak.registerExternalModule('libc', libc());
     } else self.setTimeout(registerLibC, 100);
 };

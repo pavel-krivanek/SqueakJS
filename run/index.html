@@ -22,6 +22,10 @@
             },
             onQuit: function(vm, display, options) {
                 display.showBanner(SqueakJS.appName + " stopped.");
+                if (options.keepHashOnQuit || options.preserveHashOnQuit || options.traceFFI) {
+                    console.warn("SqueakJS image stopped; preserving URL hash for debugging");
+                    return;
+                }
                 setTimeout(function() {
                     location.hash = ""; //  show index page
                     location.href = location.href.replace(/\?.*/, "");

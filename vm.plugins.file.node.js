@@ -32,6 +32,10 @@ var previousWriteBuffers = [
 
 var openFileDescriptors = [];
 
+function isValidNodeFileHandle(handle) {
+    return !!handle && Number.isInteger(handle.fd) && handle.fd >= 0;
+}
+
 Object.extend(Squeak.Primitives.prototype,
 'FilePlugin', {
     primitiveDirectoryCreate: function(argCount) {
@@ -98,6 +102,46 @@ Object.extend(Squeak.Primitives.prototype,
         this.popNandPushIfOK(argCount + 1, this.makeStArray(handles));
         return true;
     },
+    primitiveFileDescriptorType: function(argCount) {
+        var fd = this.stackInteger(0);
+        if (!this.success) return false;
+        var type = -1;
+        try {
+            var stats = fs.fstatSync(fd);
+            if (stats.isFile()) type = 3;
+            else if (stats.isFIFO() || stats.isSocket()) type = 2;
+            else if (stats.isCharacterDevice()) type = require("tty").isatty(fd) ? 1 : 2;
+            else type = 2;
+        } catch(e) {
+            type = -1;
+        }
+        this.popNandPushIfOK(argCount + 1, type);
+        return true;
+    },
+    primitiveConnectToFileDescriptor: function(argCount) {
+        var writeFlag = this.stackBoolean(0),
+            fd = this.stackInteger(1);
+        if (!this.success || fd < 0) return false;
+        var handle = this.makeFileHandle('/dev/fd/' + fd, fd, writeFlag);
+        this.popNandPushIfOK(argCount + 1, handle);
+        return true;
+    },
+    primitiveFileSync: function(argCount) {
+        var handle = this.stackNonInteger(0);
+        if (!this.success || !isValidNodeFileHandle(handle)) return false;
+        try {
+            fs.fsyncSync(handle.fd);
+        } catch(e) {
+            return false;
+        }
+        return this.popNIfOK(argCount);
+    },
+    primitiveWaitForDataWithSemaphore: function(argCount) {
+        var _semaphoreIndex = this.stackInteger(0),
+            _handle = this.stackNonInteger(1);
+        if (!this.success) return false;
+        return this.popNandPushIfOK(argCount + 1, this.vm.trueObj);
+    },
     primitiveFileOpen: function(argCount) {
         var writeFlag = this.stackBoolean(0),
             fileNameObj = this.stackNonInteger(1);
@@ -118,12 +162,12 @@ Object.extend(Squeak.Primitives.prototype,
     },
     primitiveFileSize: function(argCount) {
         var handle = this.stackNonInteger(0);
-        if (!this.success) return false;
+        if (!this.success || !isValidNodeFileHandle(handle)) return false;
         var fileSize;
         try {
             fileSize = fs.fstatSync(handle.fd).size;
         } catch(e) {
-            console.error("Failed to get file size");
+            console.error("Failed to get file size for fd " + handle.fd);
             return false;
         }
         this.popNandPushIfOK(argCount + 1, this.makeLargeIfNeeded(fileSize));
@@ -144,7 +188,7 @@ Object.extend(Squeak.Primitives.prototype,
     },
     primitiveFileAtEnd: function(argCount) {
         var handle = this.stackNonInteger(0);
-        if (!this.success) return false;
+        if (!this.success || !isValidNodeFileHandle(handle)) return false;
         var fileAtEnd;
         try {
             fileAtEnd = handle.filePos >= fs.fstatSync(handle.fd).size;
@@ -163,7 +207,7 @@ Object.extend(Squeak.Primitives.prototype,
             startIndex = this.stackInteger(1) - 1, // make zero based
             arrayObj = this.stackNonInteger(2),
             handle = this.stackNonInteger(3);
-        if (!this.success || !arrayObj.isWordsOrBytes()) return false;
+        if (!this.success || !arrayObj.isWordsOrBytes() || !isValidNodeFileHandle(handle)) return false;
         if (!count) return this.popNandPushIfOK(argCount + 1, 0);
         var array = arrayObj.bytes;
         if (!array) {
@@ -194,7 +238,7 @@ Object.extend(Squeak.Primitives.prototype,
             startIndex = this.stackInteger(1) - 1, // make zero based
             arrayObj = this.stackNonInteger(2),
             handle = this.stackNonInteger(3);
-        if (!this.success || !handle.fileWrite) return false;
+        if (!this.success || !isValidNodeFileHandle(handle) || !handle.fileWrite) return false;
         if (!count) return this.popNandPushIfOK(argCount + 1, 0);
         var array = arrayObj.bytes;
         if (!array) {
@@ -240,7 +284,7 @@ Object.extend(Squeak.Primitives.prototype,
     },
     primitiveFileFlush: function(argCount) {
         var handle = this.stackNonInteger(0);
-        if (!this.success) return false;
+        if (!this.success || !isValidNodeFileHandle(handle)) return false;
         if (handle.fd === 1 || handle.fd === 2) {
             var logger = handle.fd === 1 ? console.log : console.error;
             logger(previousWriteBuffers[handle.fd]);
@@ -258,7 +302,7 @@ Object.extend(Squeak.Primitives.prototype,
     primitiveFileTruncate: function(argCount) {
         var pos = this.stackPos32BitInt(0),
             handle = this.stackNonInteger(1);
-        if (!this.success || !handle.fileWrite) return false;
+        if (!this.success || !isValidNodeFileHandle(handle) || !handle.fileWrite) return false;
         try {
             var fileSize = fs.fstatSync(handle.fd).size;
             if (fileSize > pos) {
@@ -273,7 +317,7 @@ Object.extend(Squeak.Primitives.prototype,
     },
     primitiveFileClose: function(argCount) {
         var handle = this.stackNonInteger(0);
-        if (!this.success) return false;
+        if (!this.success || !isValidNodeFileHandle(handle)) return false;
         try {
             fs.closeSync(handle.fd);
             openFileDescriptors = openFileDescriptors.filter(function(fd) { return fd !== handle.fd; });

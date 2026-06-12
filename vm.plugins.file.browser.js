@@ -214,12 +214,38 @@ Object.extend(Squeak.Primitives.prototype,
     },
     primitiveFileStdioHandles: function(argCount) {
         var handles = [
-            null, // stdin
+            null, // stdin is not synchronously readable in the browser
             this.makeFileHandle('console.log', 'log', true),
             this.makeFileHandle('console.error', 'error', true),
         ];
         this.popNandPushIfOK(argCount + 1, this.makeStArray(handles));
         return true;
+    },
+    primitiveFileDescriptorType: function(argCount) {
+        var fd = this.stackInteger(0);
+        if (!this.success) return false;
+        // Pharo asks this before connecting stdout/stderr.  The browser has no
+        // POSIX fd table, but stdout/stderr are intentionally emulated as
+        // console-backed pipe-like streams.  Stdin stays unavailable for now
+        // because FilePlugin read primitives are synchronous while browser input
+        // is event-driven.
+        var type = (fd === 1 || fd === 2) ? 2 : -1;
+        this.popNandPushIfOK(argCount + 1, type);
+        return true;
+    },
+    primitiveConnectToFileDescriptor: function(argCount) {
+        var writeFlag = this.stackBoolean(0),
+            fd = this.stackInteger(1);
+        if (!this.success) return false;
+        if (fd === 1 && writeFlag) {
+            this.popNandPushIfOK(argCount + 1, this.makeFileHandle('console.log', 'log', true));
+            return true;
+        }
+        if (fd === 2 && writeFlag) {
+            this.popNandPushIfOK(argCount + 1, this.makeFileHandle('console.error', 'error', true));
+            return true;
+        }
+        return false;
     },
     primitiveFileTruncate: function(argCount) {
         var pos = this.stackPos32BitInt(0),

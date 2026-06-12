@@ -36,7 +36,7 @@ Object.subclass('Squeak.InstructionPrinter',
         this.highlightPC = highlightPC; // PC of highlighted line
         this.innerIndents = {};
         this.result = '';
-        this.scanner = this.method.methodSignFlag()
+        this.scanner = (this.method.methodSignFlag() || this.method.forceSista)
             ? new Squeak.InstructionStreamSista(this.method, this.vm)
             : new Squeak.InstructionStream(this.method, this.vm);
         this.oldPC = this.scanner.pc;
